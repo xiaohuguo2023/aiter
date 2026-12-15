@@ -92,6 +92,7 @@ def launch_gemm_a8w8(
     has_bias: Constexpr[int] = 0,
     a_scale_m16: Constexpr[bool] = False,
     persistent_programs: Constexpr[int] = 0,
+    scale_out_k128: Constexpr[bool] = False,
 ):
     # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
@@ -469,7 +470,9 @@ def launch_gemm_a8w8(
                 )
                 # Batched A scale is [M, B, K//32]: its row stride is B * K//32.
                 stride_ask64 = (
-                    fx.Int64(i32_stride_ascale_k) if const_expr(batched) else k64 // 32
+                    fx.Int64(i32_stride_ascale_k)
+                    if const_expr(batched or k_tail)
+                    else k64 // 32
                 )
             elif const_expr(mx128):
                 nb_oob = (i32_n // 128 - blk_n // 128) if not ALIGNED_N else None
@@ -1500,7 +1503,10 @@ def launch_gemm_a8w8(
             TOT = tile_m * GN
             GPT = (TOT + block - 1) // block
             n32_64 = fx.Int64(i32_n) // 32
-            srow = ldc64 // 32  # scale row stride = (B*N)//32
+            # Scale row stride: (B*N)//32, or whole groups of 128 columns.
+            srow = (
+                (ldc64 + 127) // 128 * 4 if const_expr(scale_out_k128) else ldc64 // 32
+            )
             q_col0 = blk_n64 // 2 if const_expr(swiglu) else blk_n64
             sbase_blk = (
                 bz64 * n32_64 if const_expr(batched) else fx.Int64(0)

@@ -580,7 +580,7 @@ def gemm_a8w8_k_pipe_valid(
 
 def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     """K-tiles the compute-bound kernel stages per TDM super."""
-    return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
+    return 1 if num_buffers == 4 and (tile_m == 256 or tile_n in (256, 320)) else 2
 
 
 # Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
