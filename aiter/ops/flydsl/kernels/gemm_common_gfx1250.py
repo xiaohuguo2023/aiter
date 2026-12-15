@@ -534,7 +534,7 @@ def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_conste
 
 def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     """K-tiles the compute-bound kernel stages per TDM super."""
-    return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
+    return 1 if num_buffers == 4 and (tile_m == 256 or tile_n in (256, 320)) else 2
 
 
 def emit_mxfp8_group32_quant(lds_c, lds_off, c8, c_off, s8, s_off):
