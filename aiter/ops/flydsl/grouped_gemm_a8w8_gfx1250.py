@@ -52,7 +52,7 @@ def grouped_a8w8_fuses_quant(
     tile_m: int, m_warp: int, n_warp: int, tile_n: int, swiglu: bool
 ) -> bool:
     """True if the kernel of this tile quantizes its output to MXFP8."""
-    return (m_warp, n_warp) != (2, 2) and tile_n % (64 if swiglu else 32) == 0
+    return tile_n % (64 if swiglu else 32) == 0
 
 
 def _check_operands(
@@ -259,6 +259,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
     w_scale_32x32: bool = False,
     swiglu: bool = False,
     swiglu_limit: float = 7.0,
+    scale_out: Tensor | None = None,
 ) -> Tensor:
     """Run the compute-bound mxfp8_32 kernel on the contiguous psum layout.
 
@@ -283,6 +284,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
         cluster_n,
         w_scale_32x32,
         swiglu,
+        scale_out,
     )
     if K < 512 or num_k_tiles % k_pair:
         raise RuntimeError(
@@ -300,7 +302,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
         TILE_K,
         2,
         2,
-        _OUT_IS_F16[Out.dtype],
+        _OUT_IS_F16.get(Out.dtype, 0),
         int(num_buffers),
         use_cluster,
         int(cluster_n),
@@ -317,7 +319,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
     )
     # fuse_quant_out, m_run_cap, c_vmem_store, xcd_swizzle, rotate_n, then the
     # grouped options.
-    tail = (False, 32, False, 0, False)
+    tail = (scale_out is not None, 32, False, 0, False)
     tail += (E, bool(swiglu), float(swiglu_limit), m_align, has_bias)
     _g._run_compiled(
         _g._gemm_a8w8_compute_bound_launcher.lazy(),
@@ -333,7 +335,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
         k_blocks,
         K,
         Out.stride(0),
-        _g._ptr_arg(Out),  # arg_out, not read
+        _g._ptr_arg(Out if scale_out is None else scale_out),  # arg_out
         1,
         _g._ptr_arg(psum),
         _g._ptr_arg(bias if bias is not None else psum),
@@ -406,11 +408,6 @@ def flydsl_grouped_gemm_a8w8_masked(
         "swiglu_limit": swiglu_limit,
     }
     if compute:
-        if scale_out is not None:
-            raise ValueError(
-                "[FlyDSL gfx1250 grouped mxfp8_32] the compute-bound kernel does "
-                "not quantize its output"
-            )
         if (tile_m, tile_n, num_buffers) not in _COMPUTE_PROFILES or tile_k != TILE_K:
             raise ValueError(
                 f"[FlyDSL gfx1250 grouped mxfp8_32] no compute-bound kernel for tile "
@@ -427,6 +424,7 @@ def flydsl_grouped_gemm_a8w8_masked(
             tile_n=tile_n,
             num_buffers=num_buffers,
             cluster_n=cluster_n,
+            scale_out=(None if scale_out is None else scale_out.view(contiguous_m, -1)),
             **kw,
         )
     else:

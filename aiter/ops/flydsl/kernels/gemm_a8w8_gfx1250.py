@@ -15,6 +15,7 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    emit_mxfp8_group32_quant,
     flush_lds_store,
     fused_silu_swiglu_elem,
     get_flush_lds_size,
@@ -1431,16 +1432,9 @@ def launch_gemm_a8w8(
             # tile_n % 32 == 0 keeps each group inside this tile -- then emit
             # e4m3 + the e8m0 ceil scale, bit-matching ATOM `quantize_fp8`
             # (amax floored at 1e-10, ceil_pow2(amax/448)).
-            from aiter.ops.flydsl.kernels.quant_utils import (
-                emit_cvt_scalef32_pk8_fp8_f32,
-                emit_mx_e8m0_scale,
-            )
-            from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
-
             lds_bf = fx.recast_iter(out_cls, c_base_ptr)
             c8 = fx.recast_iter(fx.Int8, arg_c)
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
-            v2i32_ty = T.vec(2, T.i32)
             q_cols = tile_n // 2 if swiglu else tile_n  # output columns of a tile
             GN = q_cols // 32  # quant groups per row (constexpr)
             TOT = tile_m * GN
@@ -1460,42 +1454,14 @@ def launch_gemm_a8w8(
                 j = gidx % GN
                 in_tile = (gidx < TOT) if const_expr(TOT % block != 0) else True
                 if (r < mn_oob) and in_tile:
-                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32
-                    vals = [
-                        fx.Float32(fx.ptr_load(fx.add_offset(lds_bf, lrow + e)))
-                        for e in range_constexpr(32)
-                    ]
-                    amax = abs(vals[0])
-                    for e in range_constexpr(1, 32):
-                        amax = fx.maxnumf(amax, abs(vals[e]))
-                    amax = fx.maxnumf(amax, fx.Float32(1e-10))
-                    e8 = emit_mx_e8m0_scale(
-                        amax,
-                        mode=MxScaleRoundModeInt.RoundUp,
-                        dtype=MxDtypeInt.FP8_E4M3,
-                    )
-                    scale_f32 = (fx.Int32(e8) << 23).bitcast(fx.Float32)
                     row64 = blk_m64 + fx.Int64(r)
-                    c_off = row64 * ldc64 + cbase_blk + fx.Int64(j) * 32
-                    for q in range_constexpr(4):
-                        src8 = Vec.from_elements(
-                            [vals[q * 8 + t] for t in range_constexpr(8)],
-                            fx.Float32,
-                        )
-                        packed = emit_cvt_scalef32_pk8_fp8_f32(
-                            src8.ir_value(),
-                            scale_f32,
-                            v2i32_ty=v2i32_ty,
-                            rocdl=rocdl,
-                        )
-                        fx.ptr_store(
-                            fx.Vector(packed).bitcast(fx.Int8),
-                            fx.add_offset(c8, c_off + q * 8),
-                        )
-                    s_off = row64 * srow + sbase_blk + fx.Int64(j)
-                    fx.ptr_store(
-                        Vec.from_elements([fx.Uint8(e8)], fx.Int8),
-                        fx.add_offset(s8, s_off),
+                    emit_mxfp8_group32_quant(
+                        lds_bf,
+                        fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32,
+                        c8,
+                        row64 * ldc64 + cbase_blk + fx.Int64(j) * 32,
+                        s8,
+                        row64 * srow + sbase_blk + fx.Int64(j),
                     )
             if const_expr(carry is not None and C_IN_RING):
                 # The next tile loads into the C slots that the waves read here.

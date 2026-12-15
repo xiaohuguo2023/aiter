@@ -1460,6 +1460,8 @@ def _grouped_a8w4_tdm_moe(
     )
     _compact_ascale_buf = None
     _row_to_token = _apre_row_to_token
+    # The compute-bound a8w8 GEMM1 (2x2 waves) reads a row-major scale.
+    _a1_rm_gather = _compact_ascale and _is_a8w8 and (m_warp, n_warp) == (2, 2)
     if _compact_ascale:
         _compact_ascale_buf = torch.empty(
             (token_num, model_dim // 32), dtype=torch.uint8, device=device
@@ -1544,6 +1546,7 @@ def _grouped_a8w4_tdm_moe(
                 contiguous_m,
                 wmma_rep=wmma_rep,
                 scale_k_per_tile=tile_k // 32,
+                row_major=_a1_rm_gather,
             )
 
     # Fuse gemm1 activation + MX quantization + scale preshuffle into the
@@ -1593,7 +1596,7 @@ def _grouped_a8w4_tdm_moe(
             bias=_b1,
             m_align=_align_m,
             persistent_workers=persistent_workers,
-            a_scale_m16k4=True,
+            a_scale_m16k4=not _a1_rm_gather,
             scale_out=a2_scale if _a8w8_fq else None,
         )
         if _a8w8_fq:
@@ -3390,7 +3393,11 @@ def flydsl_moe_scatter_copy_compact(
 
 @functools.cache
 def _get_compiled_scatter_preshuffle_scale(
-    row_bytes: int, wmma_rep: int, scale_k_per_tile: int, gather: bool = True
+    row_bytes: int,
+    wmma_rep: int,
+    scale_k_per_tile: int,
+    gather: bool = True,
+    row_major: bool = False,
 ):
     """Compile and cache the WMMA-preshuffle scale kernel (with/without gather)."""
     from aiter.ops.flydsl.kernels.moe_scatter_copy_preshuffle_scale import (
@@ -3399,7 +3406,7 @@ def _get_compiled_scatter_preshuffle_scale(
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
     return build_moe_scatter_copy_preshuffle_scale_module.lazy(
-        row_bytes, wmma_rep, scale_k_per_tile, gather=gather
+        row_bytes, wmma_rep, scale_k_per_tile, gather=gather, row_major=row_major
     )
 
 
@@ -3414,10 +3421,12 @@ def flydsl_moe_scatter_preshuffle_scale(
     grouped_a1_scale: (
         torch.Tensor | None
     ) = None,  # (E, max_m//wmma_rep, scale_w*wmma_rep)
+    row_major: bool = False,
 ):
     """Fused route-gather + WMMA preshuffle for e8m0 scale rows.
 
-    Returns ``grouped_a1_scale``.
+    Returns ``grouped_a1_scale``. With ``row_major`` it is the gathered rows
+    ``(E*max_m, scale_w)`` with no preshuffle.
     """
     device = a1_scale_token_u8.device
     scale_w = a1_scale_token_u8.shape[1]
@@ -3433,10 +3442,12 @@ def flydsl_moe_scatter_preshuffle_scale(
         )
 
     launch = _get_compiled_scatter_preshuffle_scale(
-        scale_w, wmma_rep, scale_k_per_tile, True
+        scale_w, wmma_rep, scale_k_per_tile, True, row_major
     )
     scale_src = a1_scale_token_u8.contiguous().view(-1, scale_w)
     scale_dst = grouped_a1_scale.view(E * (max_m // wmma_rep), scale_w * wmma_rep)
+    if row_major:
+        grouped_a1_scale = scale_dst = grouped_a1_scale.view(E * max_m, scale_w)
     _run_compiled(
         launch,
         ptr_arg(scale_src, fx.Uint8),
