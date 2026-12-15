@@ -1461,10 +1461,15 @@ def _grouped_a8w4_tdm_moe(
     _compact_ascale_buf = None
     _row_to_token = _apre_row_to_token
     # The compute-bound a8w8 GEMM1 (2x2 waves) reads a row-major scale.
-    _a1_rm_gather = _compact_ascale and _is_a8w8 and (m_warp, n_warp) == (2, 2)
+    _a1_rm_gather = (
+        _compact_ascale
+        and _is_a8w8
+        and (m_warp, n_warp) == (2, 2)
+        and model_dim % 128 == 0
+    )
     if _compact_ascale:
         _compact_ascale_buf = torch.empty(
-            (token_num, model_dim // 32), dtype=torch.uint8, device=device
+            (token_num, -(-model_dim // 128) * 4), dtype=torch.uint8, device=device
         )
         # -1 marks tile padding no route points at, which the rebuild zero-fills.
         _row_to_token = torch.full(
@@ -2438,8 +2443,8 @@ def grouped_a8w8_gate_misses(
     if activation != ActivationType.Swiglu:
         misses.append(f"{activation}, need SwiGLU")
     for name, dim in (("model_dim", model_dim), ("inter_dim", inter_dim)):
-        if dim % 128:
-            misses.append(f"{name} {dim} is not a multiple of 128")
+        if dim % 64:
+            misses.append(f"{name} {dim} is not a multiple of 64")
     for name, present in (
         ("fused EP scatter (stage2_scatter)", has_stage2_scatter),
         ("compact dispatch context", has_dispatch_context),
@@ -2608,7 +2613,7 @@ def grouped_gemm_gfx1250_a8w4(
     is_grouped_a4w4 = q_dtype_a == dtypes.fp4x2 and w_is_mxfp4
     is_grouped_a8w4 = q_dtype_a == dtypes.fp8 and w_is_mxfp4
     # MXFP8 weights (fp8 with a 1x32 e8m0 scale) take the a8w8 GEMM kernels. They
-    # have SwiGLU only, need K and N in whole 128 blocks, and run on the plain
+    # have SwiGLU only, need K and N in whole 64 blocks, and run on the plain
     # layout: no compact dispatch context and no fused EP scatter.
     w_is_mxfp8 = (
         q_dtype_w == dtypes.fp8 and w1.dtype == dtypes.fp8 and w2.dtype == dtypes.fp8

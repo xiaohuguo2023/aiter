@@ -150,19 +150,12 @@ def launch_gemm_a8w8(
     # k_tail: K is a multiple of 32 but not of tile_k. The k-tile count rounds
     # up and the last tile's K-advancing TDM loads clamp their inner extent to
     # the valid K, so the hardware zero-fills the rest and those products add
-    # nothing. Only the row-major layouts are covered: a shuffled A or n32k4
-    # scale does not keep its leading K bytes contiguous.
-    if k_tail and not (
-        mx32
-        and b_scale_32x32
-        and not a_preshuffle
-        and not a_scale_preshuffled
-        and split_k == 1
-        and not preload
-    ):
+    # nothing. A preshuffled A scale and an n32k4 B scale have K rounded up to
+    # 128. A shuffled A does not keep its leading K bytes contiguous.
+    if k_tail and not (mx32 and not a_preshuffle and split_k == 1 and not preload):
         raise ValueError(
-            "[FlyDSL gfx1250] k_tail needs mxfp8_32 with a 32x32 B scale, a "
-            "row-major A and A scale, split_k 1 and no scale preload"
+            "[FlyDSL gfx1250] k_tail needs mxfp8_32, a row-major A, split_k 1 "
+            "and no scale preload"
         )
     # A-preshuffle: A is shuffle_mxfp8fp4_a-tiled, [M, K] -> [M/2, K/128, 2, 128]
     A_PAIR = 2 if a_preshuffle else 1
@@ -364,10 +357,17 @@ def launch_gemm_a8w8(
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
             # the whole K and boundary_check drops what lies past it.
-            K_TILES = (i32_k + tile_k - 1) // tile_k
+            K_TILES = K_REAL = (i32_k + tile_k - 1) // tile_k
+            if const_expr(persistent_programs):
+                # Whole ring turns: the K tiles past K_REAL load zeros and have
+                # no compute.
+                K_TILES = (K_TILES + num_buffers - 1) // num_buffers * num_buffers
         else:
             K_TILES = i32_k // (tile_k * split_k)
         k64 = fx.Int64(i32_k)
+        # K of the preshuffled A scale and the n32k4 B scale: whole groups of 128.
+        ks32 = (i32_k + 127) // 128 * 128 if const_expr(k_tail) else i32_k
+        ks64 = fx.Int64(ks32)
         lda64 = fx.Int64(i32_lda)
         ldc64 = fx.Int64(i32_ldc)
 
@@ -424,7 +424,7 @@ def launch_gemm_a8w8(
         gC_base = fx.recast_iter(
             fx.PointerType.get(out_cls.ir_type, arg_c.address_space), arg_c
         )
-        W_A, W_B = 0, 1
+        W_A, W_B = 0, 1 % num_waves
         W_SA, W_SB = 2 % num_waves, 3 % num_waves
         B_TILE = (tile_n // 16, tile_k * 16)
         if const_expr(A_PAD_SPLIT == 1):
@@ -525,12 +525,12 @@ def launch_gemm_a8w8(
                 # i32_k // 128 for mx128, split-k base included.
                 if const_expr(mx32):
                     if const_expr(a_scale_preshuffled):
-                        sa_row64 = k64 * SA_GRP // 32
+                        sa_row64 = ks64 * SA_GRP // 32
                         sa_off0 = blk_m64 // SA_GRP * sa_row64
                         gSA = _gv(
                             arg_scale_a,
                             sa_off0,
-                            (sa_oob, i32_k * SA_GRP // 32),
+                            (sa_oob, ks32 * SA_GRP // 32),
                             (sa_row64, 1),
                         )
                         atomSA, blkSA = _tdm1(gSA, SA_SHAPE, SA_SHAPE[1], a_mask)
@@ -548,13 +548,13 @@ def launch_gemm_a8w8(
 
                     # Both B scale layouts hold N*K/1024 (32x32) or N*K/32 (n32k4)
                     # bytes per batch, one 32-row super-row after another.
-                    sb_row = k64 // 32 if const_expr(b_scale_32x32) else k64
+                    sb_row = k64 // 32 if const_expr(b_scale_32x32) else ks64
                     sb_off0 = blk_n64 // 32 * sb_row
                     if const_expr(batched):
                         sb_off0 = sb_off0 + bz64 * (fx.Int64(i32_n) // 32) * sb_row
                     if const_expr(grouped):
                         sb_off0 = sb_off0 + grp64 * (fx.Int64(i32_n) // 32) * sb_row
-                    sb_k = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
+                    sb_k = i32_k // 32 if const_expr(b_scale_32x32) else ks32
                     gSB = _gv(arg_scale_b, sb_off0, (SB_SHAPE[0], sb_k), (sb_row, 1))
                     atomSB, blkSB = _tdm1(
                         gSB, SB_SHAPE, SB_SHAPE[1], b_mask, cache=B_CACHE
@@ -1335,7 +1335,15 @@ def launch_gemm_a8w8(
                     def nxt_stage(j=j):
                         issue(j % num_buffers, j, loads=nxt_loads, gate=has_next)
 
-                compute_ktile(buf, _scale_buf(pbuf, kt), nxt_stage)
+                if const_expr(k_tail and persistent_programs):
+                    if kt < K_REAL:
+                        compute_ktile(buf, _scale_buf(pbuf, kt), nxt_stage)
+                    # The inner branch is a runtime one, so the two do not merge.
+                    if const_expr(nxt_stage is not None):  # noqa: SIM102
+                        if kt >= K_REAL:
+                            nxt_stage()
+                else:
+                    compute_ktile(buf, _scale_buf(pbuf, kt), nxt_stage)
 
         accs = None
         if const_expr(is_mxscale):
